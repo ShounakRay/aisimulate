@@ -18,6 +18,9 @@ Decoding with the producer's typed ``ForwardPassMetrics`` would drop them
 Idle heartbeats are kept as published. Run one recorder per capture run and per output file, and
 split tiers afterwards by receive time. A summary with the message count and
 gaps between received sequence numbers is written to ``<output>.summary.json`` on exit.
+The fields the recorder chooses name the output file and the endpoint scheme (a ZeroMQ transport
+name, else null), not a path or an address. The ``error`` text of a failed run is the exception's
+``repr`` with the endpoint and the output path replaced.
 """
 
 from __future__ import annotations
@@ -32,6 +35,40 @@ from pathlib import Path
 from typing import IO, Any
 
 Frame = tuple[bytes, bytes]  # (sequence, payload)
+# The transports ZeroMQ accepts in an endpoint; anything else before ``://`` could be a path or a host name.
+ZMQ_TRANSPORTS = frozenset({"ipc", "tcp", "inproc", "pgm", "epgm", "udp", "vmci", "norm", "tipc"})
+
+
+def _redacted(text: str, endpoint: str, output: Path) -> str:
+    """``text`` with the endpoint and the output path (as given, absolute and resolved) replaced by placeholders.
+
+    Best effort: a path that cannot be resolved is left out of the replacements, never an error of its own.
+    pyzmq appends ``(addr='<endpoint>')`` to the error of a rejected endpoint (formatted with ``!r``), and a failed
+    open names the path.
+    """
+    try:
+        resolved = str(output.resolve())
+    except (
+        OSError,
+        RuntimeError,
+    ):  # a symlink loop (RuntimeError before Python 3.13): redaction must not hide the failure
+        resolved = ""
+    for value, label in (
+        (endpoint, "<endpoint>"),
+        (resolved, "<output>"),
+        (str(output.absolute()), "<output>"),
+        (str(output), "<output>"),
+    ):
+        # a message that formats the value with !r, inside an exception's repr, escapes backslashes and quotes once
+        # per layer, so redact the value as it reads after each layer, longest first
+        forms, form = [], value
+        for _ in range(3):
+            forms.append(form)
+            form = repr(form)[1:-1]
+        for form in sorted(set(forms), key=len, reverse=True):
+            if form:
+                text = text.replace(form, label)
+    return text
 
 
 def record_frames(
@@ -145,11 +182,14 @@ def main(argv: list[str]) -> int:
         failure = error
     summary["complete"] = failure is None
     if failure is not None:
-        summary["error"] = repr(failure)
+        summary["error"] = _redacted(repr(failure), args.endpoint, args.output)
+    scheme, sep, _ = args.endpoint.partition("://")
     summary.update(
         {
-            "endpoint": args.endpoint,
-            "output": str(args.output),
+            # Names, not locations: the sidecar travels with published captures, and an absolute path or an endpoint
+            # address would name the collection host. Only a ZeroMQ transport name is a scheme.
+            "endpoint_scheme": scheme if sep and scheme in ZMQ_TRANSPORTS else None,
+            "output": args.output.name,
             "started_unix_s": started,
             "stopped_unix_s": time.time(),
         }
