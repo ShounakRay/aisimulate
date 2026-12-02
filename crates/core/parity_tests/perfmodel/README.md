@@ -133,8 +133,9 @@ commit `08f2e7372b8ef40e62259abdd102f87cc095260f`, with `--release --locked
 `6cebbf7c6b0fe705c5b1285a0e0acddbc4354bc151fa59333bec83b848b67f0d`;
 the loaded `_runtime.abi3.so` SHA-256 is
 `3d541cb5c7aab8f1212232359cd49892c569aeb1ed5a4e0e0fc1fb12969fdc81`.
-The current verification reuses that saved wheel: subsequent source edits
-are confined to a `#[cfg(test)]` PyO3 API correction and evidence files.
+Verification at `0033560960cbc75d4556a6a8784dc63eb13d7bec` reused that
+saved wheel: its source edits were confined to a `#[cfg(test)]` PyO3 API
+correction and evidence files. Later merges of main require a rebuilt wheel.
 These are predicted latencies from shipped tables, not measured serving
 accuracy or a verified torch-profiler trace.
 
@@ -156,9 +157,9 @@ python crates/core/parity_tests/perfmodel/pin_goldens.py --refresh \
   kimi-k3-b300-sglang-next-nospec::static
 ```
 
-To verify the committed pairs and reproduce the causal experiment without
-rewriting the fixtures, use the matching optimized wheel and run from the
-repository root:
+To verify these historical committed pairs and reproduce the causal experiment
+without rewriting fixtures, use the source at `0033560960` and the matching
+optimized wheel above, then run from that checkout's repository root:
 
 ```bash
 python benchmarks/evidence/pr436-kimi-k3/verify_golden_delta.py
