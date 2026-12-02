@@ -661,15 +661,15 @@ def test_registered_build_failure_is_not_direct_fallback(profile_dict, monkeypat
     monkeypatch.setattr(engine, "_literal_backend_version", lambda _s, _b, version, *_args: version)
     observed = []
 
-    def broken_model(_path, config, _backend):
-        observed.append(config.fmha_quant_mode.name)
+    def broken_model(_path, config, _backend, version, *, database):
+        observed.append((config.fmha_quant_mode.name, version))
         raise RuntimeError("registered model has an unrelated implementation error")
 
     monkeypatch.setattr(engine, "get_model", broken_model)
     monkeypatch.setattr(engine, "_direct_fpm_spec_json", _fail_graph)
     with pytest.raises(ValueError, match="unrelated implementation error"):
         RustForwardPassPerfModel.best_available(_request(profile_dict))
-    assert observed == ["fp8"]
+    assert observed == [("fp8", profile_dict["deployments"][0]["backend_version"])]
 
 
 @pytest.mark.parametrize(
@@ -1139,6 +1139,26 @@ def test_speculative_round_profile_rejects_implicit_or_mismatched_execution(spec
         _normalize(config)
 
 
+@pytest.mark.parametrize("resources", ["missing", "geometry", "declared", "observed"])
+def test_speculative_round_construction_requires_observed_memory(speculative_profile, resources):
+    deployment = speculative_profile["deployments"][0]
+    if resources == "missing":
+        deployment.pop("resources")
+    elif resources != "observed":
+        deployment["resources"].pop("runtime_memory")
+        if resources == "declared":
+            deployment["resources"].update(
+                weights_bytes=100, activations_bytes=20, runtime_overhead_bytes=30, comm_overhead_bytes=50
+            )
+    config = _request(speculative_profile, "direct", nextn=3)
+    if resources == "observed":
+        normalized = RustForwardPassPerfModel.normalize_config(config)
+        assert normalized["fpm_profile"]["deployments"][0]["resources"]["runtime_memory"]["kv_cache_bytes"] == 600
+    else:
+        with pytest.raises(ValueError, match="resources are pending|require observed runtime memory"):
+            RustForwardPassPerfModel.best_available(config)
+
+
 def test_speculative_round_memory_forwards_depth_and_uses_observed_pool(
     speculative_profile, profile_memory, monkeypatch
 ):
@@ -1577,7 +1597,8 @@ def test_cache_group_transfer_bytes_follow_the_rust_rules(grouped_profile, index
 
 
 def test_cache_group_transfer_bytes_can_exceed_the_page(grouped_profile):
-    # A transfer size above the page of the group is valid: the field allows bytes beyond the page.
+    # The measured bytes that vLLM 0.32.0 reads for one attention block of GLM-5.3-Flash at TP 4, against the page
+    # of 13,045,120 bytes of the hand-made vLLM 0.31.0 profile (benchmarks/evidence/nixl-pd-transfer-bytes-20261115/).
     groups = grouped_profile["deployments"][0]["resources"]["cache_groups"]
     groups[0].update(page_size_bytes=13_045_120, transfer_bytes_per_block=21_978_496)
     group = load_fpm_profile(grouped_profile).deployments[0].resources.cache_groups[0]
@@ -1756,6 +1777,7 @@ def test_profile_block_budget_preserves_resource_provenance(profile_dict, profil
         ({"max_num_tokens": True}, "positive integer"),
         ({"fmha_quant_mode": "bfloat16"}, "identity conflict"),
         ({"attention_backend": "different"}, "identity conflict"),
+        ({"moe_kernel_source": "pinned_source"}, "do not support moe_kernel_source"),
         # Prefill CP is a supported knob; a profile without that cell fails loud.
         ({"cp_size": 2}, "no matching FPM deployment profile"),
         ({"nextn": 1}, "nextn must be 0"),
@@ -2214,8 +2236,8 @@ def test_registered_glm_auto_retains_sol_with_explicit_fp8_fmha(profile_dict, mo
     real_get_model = engine.get_model
     built_models = []
 
-    def record_model(*args):
-        model = real_get_model(*args)
+    def record_model(*args, **kwargs):
+        model = real_get_model(*args, **kwargs)
         built_models.append(model)
         return model
 
@@ -2689,3 +2711,34 @@ def test_profile_rejects_unsupported_fpm_options_at_canonical_and_compile_bounda
             fpm_interpolation="direct",
             fpm_options=options,
         )
+
+
+@pytest.mark.parametrize("dcp", [1, 4])
+def test_linear_profile_memory_requires_recorded_dcp1(profile_memory, dcp):
+    if dcp == 1:
+        assert profile_memory(dcp_size=dcp)["total_kv_size_tokens"] == 60
+    else:
+        with pytest.raises(ValueError, match="FPM linear profile capacity is recorded at DCP1"):
+            profile_memory(dcp_size=dcp)
+
+
+@pytest.mark.parametrize("profile_backend", ["flashmla", "trtllm_mla"])
+@pytest.mark.parametrize("override", [None, "match", "conflict"])
+def test_profile_memory_wire_attention_identity(profile_dict, native_profile_config, profile_backend, override):
+    from aisim_core.sdk.fpm_profile import _quantization_from_engine_config
+
+    profile_dict["deployments"][0]["attention_backend"] = profile_backend
+    compile_config, _ = native_profile_config
+    wire = compile_config()
+    supplied = "trtllm_mla" if profile_backend == "flashmla" else "flashmla"
+    if override == "conflict":
+        wire["extra"]["attention_backend"] = supplied
+        with pytest.raises(ValueError, match="identity conflict: attention_backend"):
+            _quantization_from_engine_config(json.dumps(wire))
+    else:
+        if override is None:
+            wire["extra"].pop("attention_backend", None)
+        else:
+            assert wire["extra"]["attention_backend"] == profile_backend
+        modes = _quantization_from_engine_config(json.dumps(wire))
+        assert modes["kvcache_quant_mode"] == profile_dict["deployments"][0]["kv_cache_dtype"]

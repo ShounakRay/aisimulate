@@ -26,7 +26,8 @@ use super::grouped::{GroupedBlockPool, GroupedKvPool, GroupedLease};
 use super::grouped_prefix::{
     AdmissionLimits, GroupedHit, GroupedPrefixCoordinator, GroupedPrefixRules, StoredGroupedHit,
 };
-use super::state_cache_manager::{StateCacheManager, StateRequest};
+use super::grouped_transfer::GroupedTransferRules;
+use super::state_cache_manager::{StateAlignRules, StateCacheManager, StateRequest, StateRestore};
 use crate::engine::belady::BeladyOracle;
 use crate::engine::cache::vllm_block_pool::{
     BlockCopyId, BlockReservation, CacheKey, ReserveOutcome, VllmBlockPool,
@@ -108,62 +109,6 @@ pub(crate) fn apply_prefix_recompute(
     apply_mtp_prefix_recompute(policy, block_size, mtp_enabled, prefill_cost)
 }
 
-/// The align-mode boundaries where a prompt's state is retained: the last full
-/// block before its final token, a block-aligned resend's last full block, and
-/// the hash-unit tail. Under the EAGLE block drop each sits one block (or unit)
-/// earlier, and the first two differ when the prompt ends on a block.
-pub(crate) fn state_boundaries(
-    prompt: usize,
-    block_size: usize,
-    unit: usize,
-    eagle_block_drop: bool,
-) -> (usize, usize, usize) {
-    if eagle_block_drop {
-        (
-            (prompt / block_size * block_size).saturating_sub(block_size),
-            (prompt.saturating_sub(1) / block_size * block_size).saturating_sub(block_size),
-            (prompt / unit * unit).saturating_sub(unit),
-        )
-    } else {
-        let full = prompt.saturating_sub(1) / block_size * block_size;
-        (full, full, prompt / unit * unit)
-    }
-}
-
-/// vLLM 43b4aaea's internal Mamba prefill checkpoint for the prefill chunk
-/// `[query_start, query_end)`: `get_mamba_prefill_checkpoint_position` and
-/// `is_mamba_prefill_checkpoint_valid` (vllm/v1/kv_cache_interface.py), with
-/// Mamba2's `prefill_checkpoint_alignment = 1`. Returns the position of the
-/// state the chunk exports from inside its forward.
-///
-/// The scheduler keys the position on `prefill_end` to decide whether a chunk
-/// exports it; the block the manager reserves is keyed on the chunk end. They
-/// differ only for a resumed request whose chunk runs past `prefill_end`.
-pub(crate) fn mamba_prefill_checkpoint(
-    query_start: usize,
-    query_end: usize,
-    prefill_end: usize,
-    position_tokens: usize,
-    hash_block_size: usize,
-    block_size: usize,
-    drop_eagle_block: bool,
-) -> Option<usize> {
-    if position_tokens == 0 || query_end < prefill_end {
-        return None;
-    }
-    let mut position = (position_tokens - 1) / hash_block_size * hash_block_size;
-    if drop_eagle_block {
-        position = position.saturating_sub(hash_block_size);
-    }
-    // vLLM's `checkpoint_col > initial_state_col`, with both columns shifted
-    // up by one so they stay unsigned.
-    (query_start.is_multiple_of(hash_block_size)
-        && query_end.div_ceil(block_size) > query_start.div_ceil(block_size) + 1
-        && query_start + hash_block_size <= position
-        && position < query_end)
-        .then_some(position)
-}
-
 struct PendingStore {
     parent_hash: Option<SequenceHash>,
     local_hash: Option<BlockHash>,
@@ -201,6 +146,81 @@ struct StateMiss {
     epoch: (u64, u64),
     /// Leading blocks that hit the prefix cache.
     overlap_blocks: usize,
+}
+
+/// Prefix hash units in one span of a [`PrefixHashMemo`].
+const PREFIX_MEMO_SPAN_UNITS: usize = 512;
+/// Spans a [`PrefixHashMemo`] records, marked or kept, before it starts
+/// over: at most 8 MiB of kept hashes. It only helps while the spans of the
+/// prompts still repeating fit.
+const PREFIX_MEMO_SPANS: usize = 2048;
+
+/// Appends the chained hashes of the `unit`-token blocks of `tokens`, which
+/// follow the blocks hashed in `hashes`.
+fn extend_prefix_hashes(hashes: &mut Vec<SequenceHash>, tokens: &[u32], unit: usize) {
+    let mut parent = hashes.last().copied();
+    hashes.extend(block_hashes(tokens, unit).map(|local| {
+        let hash = parent
+            .map(|p| compute_next_sequence_hash(p, local))
+            .unwrap_or(local);
+        parent = Some(hash);
+        hash
+    }));
+}
+
+/// The prefix hashes of the prompt spans one engine has hashed twice, so that
+/// a prompt that repeats a prefix (the next turn of a session, a shared
+/// system prompt) copies those spans instead of hashing the tokens again.
+///
+/// The key of a span is the identity of its last block, which, like the
+/// span's chained hashes, is a function of every token up to the end of the
+/// span. A span is only marked the first time it is hashed, so that a prompt
+/// that never repeats copies nothing.
+pub(crate) struct PrefixHashMemo {
+    unit: usize,
+    span_tokens: usize,
+    span_blocks: usize,
+    max_spans: usize,
+    /// Each recorded span, with its start in `hashes` once it is kept.
+    spans: FxHashMap<SequenceHash, Option<usize>>,
+    hashes: Vec<SequenceHash>,
+}
+
+impl PrefixHashMemo {
+    /// `None` when a span does not end on a block boundary.
+    pub(crate) fn new(unit: usize, block_size: usize) -> Option<Self> {
+        let span_tokens = PREFIX_MEMO_SPAN_UNITS * unit;
+        span_tokens.is_multiple_of(block_size).then(|| Self {
+            unit,
+            span_tokens,
+            span_blocks: span_tokens / block_size,
+            max_spans: PREFIX_MEMO_SPANS,
+            spans: FxHashMap::default(),
+            hashes: Vec::new(),
+        })
+    }
+
+    fn kept(&self, key: SequenceHash) -> Option<&[SequenceHash]> {
+        let start = (*self.spans.get(&key)?)?;
+        Some(&self.hashes[start..start + PREFIX_MEMO_SPAN_UNITS])
+    }
+
+    /// Records that the span under `key` was hashed to `span`: marks it the
+    /// first time and keeps `span` the second.
+    fn record(&mut self, key: SequenceHash, span: &[SequenceHash]) {
+        if let Some(start) = self.spans.get_mut(&key) {
+            if start.is_none() {
+                *start = Some(self.hashes.len());
+                self.hashes.extend_from_slice(span);
+            }
+            return;
+        }
+        if self.spans.len() == self.max_spans {
+            self.spans.clear();
+            self.hashes.clear();
+        }
+        self.spans.insert(key, None);
+    }
 }
 
 /// Move-only native-G1 ownership token attached to one scheduler request.
@@ -283,17 +303,49 @@ impl BlockRequestLease {
     }
 
     pub(crate) fn configure_prefix_hashes(&mut self, tokens: &[u32], unit: usize) {
-        self.prompt_tokens = tokens.len();
-        let mut parent = None;
-        let hashes = block_hashes(tokens, unit)
-            .map(|local| {
-                let hash = parent
-                    .map(|p| compute_next_sequence_hash(p, local))
-                    .unwrap_or(local);
-                parent = Some(hash);
-                hash
-            })
-            .collect();
+        let mut hashes = Vec::with_capacity(tokens.len() / unit);
+        extend_prefix_hashes(&mut hashes, tokens, unit);
+        self.set_prefix_hashes(tokens.len(), unit, hashes);
+    }
+
+    /// [`Self::configure_prefix_hashes`] at the unit of `memo`, for a lease
+    /// whose block identities hash its tokens (prefix caching). The leading
+    /// spans that `memo` keeps are copied from it; the rest of the prompt is
+    /// hashed, and its spans recorded.
+    pub(crate) fn configure_prefix_hashes_memoized(
+        &mut self,
+        tokens: &[u32],
+        memo: &mut PrefixHashMemo,
+    ) {
+        let (unit, span_tokens, span_blocks) = (memo.unit, memo.span_tokens, memo.span_blocks);
+        let entries = &self.entries;
+        let key = |span: usize| {
+            entries
+                .get((span + 1) * span_blocks - 1)?
+                .identity
+                .sequence_hash
+        };
+        let spans = tokens.len() / span_tokens;
+        let mut hashes = Vec::with_capacity(tokens.len() / unit);
+        let mut copied = 0;
+        while copied < spans
+            && let Some(span) = key(copied).and_then(|key| memo.kept(key))
+        {
+            hashes.extend_from_slice(span);
+            copied += 1;
+        }
+        extend_prefix_hashes(&mut hashes, &tokens[copied * span_tokens..], unit);
+        for span in copied..spans {
+            if let Some(key) = key(span) {
+                let start = span * PREFIX_MEMO_SPAN_UNITS;
+                memo.record(key, &hashes[start..start + PREFIX_MEMO_SPAN_UNITS]);
+            }
+        }
+        self.set_prefix_hashes(tokens.len(), unit, hashes);
+    }
+
+    fn set_prefix_hashes(&mut self, prompt_tokens: usize, unit: usize, hashes: Vec<SequenceHash>) {
+        self.prompt_tokens = prompt_tokens;
         self.prefix_hashes = Some((unit, hashes));
         // The hashes are an input of the grouped search.
         if let Some(stored) = &mut self.grouped_hit {
@@ -467,6 +519,10 @@ pub(crate) struct DestinationReservation {
 }
 
 impl DestinationReservation {
+    pub(crate) fn fresh_source_reads(&self) -> impl Iterator<Item = SourceReuseDependency> + '_ {
+        self.pool.fresh_source_reads()
+    }
+
     pub(crate) fn transferable_prompt_tokens(&self, block_size: usize) -> usize {
         self.pool
             .fresh_len()
@@ -576,6 +632,8 @@ pub(crate) struct VllmKvManager {
     grouped: Option<GroupedKvPool>,
     /// The prefix cache rules of a grouped cache in block mode.
     grouped_prefix: Option<GroupedPrefixCoordinator>,
+    /// The P/D transfer rules of a grouped cache on a prefill or decode rank.
+    grouped_transfer: Option<GroupedTransferRules>,
     state_cache: Option<StateCacheManager>,
     prefix_match_unit: Option<usize>,
     /// Present while a host tier takes recurrent-state stores.
@@ -607,6 +665,15 @@ impl VllmKvManager {
         self.grouped_prefix = Some(GroupedPrefixCoordinator::new(rules, limits));
     }
 
+    /// Set the P/D transfer rules of the grouped cache.
+    pub(crate) fn set_grouped_transfer_rules(&mut self, rules: GroupedTransferRules) {
+        assert!(
+            self.grouped.is_some(),
+            "grouped transfer rules need a grouped cache"
+        );
+        self.grouped_transfer = Some(rules);
+    }
+
     pub(crate) fn grouped(&self) -> Option<&GroupedKvPool> {
         self.grouped.as_ref()
     }
@@ -615,6 +682,10 @@ impl VllmKvManager {
         self.grouped_prefix
             .as_ref()
             .map(GroupedPrefixCoordinator::rules)
+    }
+
+    pub(crate) fn grouped_transfer(&self) -> Option<&GroupedTransferRules> {
+        self.grouped_transfer.as_ref()
     }
 
     pub(crate) fn set_belady_oracle(&mut self, oracle: BeladyOracle) {
@@ -647,6 +718,7 @@ impl VllmKvManager {
             next_event_id: 0,
             grouped: None,
             grouped_prefix: None,
+            grouped_transfer: None,
             state_cache: None,
             prefix_match_unit: None,
             state_handoffs: None,
@@ -786,64 +858,28 @@ impl VllmKvManager {
         reserved_blocks: usize,
     ) -> AllocationRequirement {
         let token_blocks = known_tokens.div_ceil(self.block_size);
-        if let Some(manager) = &self.state_cache
-            && cost.cached_tokens > 0
-            && lease
-                .state_hash(cost.cached_tokens, self.block_size)
-                .is_some_and(|hash| manager.defers_same_step_hit(hash))
-        {
+        let token_growth = token_blocks
+            .saturating_sub((cost.active_cached_tokens / self.block_size).max(reserved_blocks));
+        let Some(manager) = &self.state_cache else {
+            return AllocationRequirement::Blocks(token_growth);
+        };
+        let prefix = lease.state_hash(cost.cached_tokens, self.block_size);
+        if prefix.is_some_and(|hash| manager.defers_same_step_hit(hash)) {
             // vLLM cannot allocate a hit on a state cached in this step: it
             // asks for num_gpu_blocks + 1, so the request waits.
             return AllocationRequirement::Blocks(self.pool.capacity() + 1);
         }
-        let checkpoint_blocks = self.admission_checkpoint_blocks(cost.cached_tokens, known_tokens);
-        if let Some(state) = &self.state_cache {
-            let copies = if cost.cached_tokens > 0 { 2 } else { 1 };
-            if known_tokens == 0
-                || token_blocks
-                    .saturating_add(state.blocks_per_state.saturating_mul(copies))
-                    .saturating_add(state.speculative_blocks)
-                    .saturating_add(checkpoint_blocks)
-                    .saturating_add(usize::from(
-                        !cost.cached_tokens.is_multiple_of(self.block_size),
-                    ))
-                    > self.pool.capacity()
-            {
-                return AllocationRequirement::Impossible;
-            }
-        }
-        AllocationRequirement::Blocks(
-            token_blocks
-                .saturating_sub((cost.active_cached_tokens / self.block_size).max(reserved_blocks))
-                .saturating_add(self.state_restore_overhead(lease, cost.cached_tokens))
-                .saturating_add(checkpoint_blocks),
-        )
-    }
-
-    /// vLLM's full-ISL admission counts the checkpoint block of the prefill
-    /// that resumes at the hit (vLLM 43b4aaea MambaManager's
-    /// `get_num_blocks_to_allocate` with `apply_admission_cap`).
-    fn admission_checkpoint_blocks(&self, cached_tokens: usize, known_tokens: usize) -> usize {
-        let Some(manager) = &self.state_cache else {
-            return 0;
+        let Some(additional) = manager.admission_blocks(
+            &self.pool,
+            lease.state.as_deref(),
+            cost.cached_tokens,
+            known_tokens,
+            self.block_size,
+            || prefix.map(|hash| self.state_restore(lease, cost.cached_tokens, hash)),
+        ) else {
+            return AllocationRequirement::Impossible;
         };
-        let Some(block_size) = manager
-            .align_block_size
-            .filter(|_| manager.prefill_checkpoint)
-        else {
-            return 0;
-        };
-        // The gate's query runs to the full sequence, which reaches prefill_end.
-        mamba_prefill_checkpoint(
-            cached_tokens,
-            known_tokens,
-            known_tokens,
-            known_tokens,
-            block_size,
-            block_size,
-            manager.speculative_drop(),
-        )
-        .map_or(0, |_| manager.blocks_per_state)
+        AllocationRequirement::Blocks(token_growth.saturating_add(additional))
     }
 
     /// Check the operation's peak, including any required preservation copy.
@@ -971,44 +1007,18 @@ impl VllmKvManager {
         })
     }
 
-    fn state_restore_overhead(&self, lease: &BlockRequestLease, cached_tokens: usize) -> usize {
-        let Some(manager) = &self.state_cache else {
-            return 0;
+    fn state_restore(
+        &self,
+        lease: &BlockRequestLease,
+        cached_tokens: usize,
+        prefix: SequenceHash,
+    ) -> StateRestore {
+        let token_tail = if cached_tokens.is_multiple_of(self.block_size) {
+            None
+        } else {
+            self.partial_token_key(lease, cached_tokens)
         };
-        // A window a host load landed is resumed in place: its next write
-        // goes into the landed state, with no copy of the window G1 cached.
-        if manager.sliding_window.is_some()
-            && let Some(state) = lease.state.as_deref()
-            && !state.working.is_empty()
-            && state.computed_tokens == cached_tokens
-        {
-            return 0;
-        }
-        let inactive_source_blocks =
-            lease
-                .state_hash(cached_tokens, self.block_size)
-                .map_or(0, |hash| {
-                    let states: usize = manager
-                        .snapshot_keys(&self.pool, hash)
-                        .filter(|&key| self.pool.key_hit(key).is_some_and(|hit| !hit.is_active))
-                        .map(|key| self.pool.key_blocks(key))
-                        .sum();
-                    states
-                        + usize::from(
-                            !cached_tokens.is_multiple_of(self.block_size)
-                                && self
-                                    .partial_token_key(lease, cached_tokens)
-                                    .and_then(|key| self.pool.key_hit(key))
-                                    .is_some_and(|hit| !hit.is_active),
-                        )
-                });
-        // A state restored from G2 landed with its speculative blocks; vLLM
-        // adds them only for a request that holds no blocks yet.
-        let held = lease
-            .state
-            .as_ref()
-            .map_or(0, |state| state.speculative.len());
-        manager.reserved_blocks() - held + inactive_source_blocks
+        StateRestore { prefix, token_tail }
     }
 
     /// Atomically allocate the native lease through `cumulative_tokens`.
@@ -1336,52 +1346,35 @@ impl VllmKvManager {
             .div_ceil(self.block_size)
             .min(lease.entries.len());
         let new_tokens = target.saturating_sub(previous);
-        let new_work = lease
-            .state
-            .as_ref()
-            .is_none_or(|state| state.working.is_empty());
+        let state_plan = manager.plan(
+            &self.pool,
+            lease.state.as_deref(),
+            cumulative_tokens,
+            lease.prefill_checkpoint,
+        );
+        let state_blocks = manager.fresh_blocks(&state_plan);
         let reused_tokens = reusable_prefix_blocks.saturating_sub(previous);
         assert!(reused_tokens <= new_tokens);
         let mut keys = lease.entries[previous..previous + reused_tokens]
             .iter()
             .map(|entry| CacheKey::Token(entry.identity.sequence_hash.expect("cached token hash")))
             .collect::<Vec<_>>();
-        if new_work && reusable_tokens > 0 {
+        if state_plan.starts() && reusable_tokens > 0 {
             let prefix = lease
                 .state_hash(reusable_tokens, self.block_size)
                 .expect("cached state hash");
+            let hit = self.state_restore(lease, reusable_tokens, prefix);
             assert!(
-                manager.has_snapshot(&self.pool, prefix),
+                manager.has_snapshot(&self.pool, hit.prefix),
                 "authorized state checkpoint disappeared"
             );
-            if partial_source {
-                keys.push(
-                    self.partial_token_key(lease, reusable_tokens)
-                        .expect("authorized attention tail disappeared"),
-                );
-            }
-            keys.extend(manager.snapshot_keys(&self.pool, prefix));
+            assert!(
+                !partial_source || hit.token_tail.is_some(),
+                "authorized attention tail disappeared"
+            );
+            keys.extend(manager.restore_keys(&self.pool, hit));
         }
-        let write_blocks = self.state_write_blocks(lease, cumulative_tokens);
-        // vLLM reserves one checkpoint block per Mamba group for a pass that
-        // exports the prompt's last full-block state from inside its forward.
-        let checkpoint_blocks = if lease.prefill_checkpoint.is_some()
-            && lease
-                .state
-                .as_ref()
-                .is_none_or(|state| state.checkpoint.is_empty())
-        {
-            manager.blocks_per_state
-        } else {
-            0
-        };
-        let fresh = write_blocks + new_tokens - reused_tokens
-            + checkpoint_blocks
-            + if new_work {
-                manager.reserved_blocks()
-            } else {
-                0
-            };
+        let fresh = state_blocks + new_tokens - reused_tokens;
         let total = keys
             .len()
             .checked_add(fresh)
@@ -1405,34 +1398,18 @@ impl VllmKvManager {
             entry.pending_cache =
                 self.enable_prefix_caching && entry.identity.sequence_hash.is_some();
         }
-        if new_work {
-            let state = lease.state.get_or_insert_with(Default::default);
-            state.working = (0..manager.blocks_per_state)
-                .map(|_| self.pool.allocate_private(&mut outcome.reservation))
-                .collect();
-            state.speculative = (0..manager.speculative_blocks)
-                .map(|_| self.pool.allocate_private(&mut outcome.reservation))
-                .collect();
-            state.computed_tokens = reusable_tokens;
-            if self.prefix_match_unit.is_some() {
-                state.working_slot = Some(cumulative_tokens.saturating_sub(1) / self.block_size);
-            }
-        }
-        if let (Some(manager), Some(state)) = (&mut self.state_cache, &mut lease.state) {
-            manager.prepare_write(
-                &mut self.pool,
-                state,
-                cumulative_tokens,
-                &mut outcome.reservation,
-            );
-            if checkpoint_blocks > 0 {
-                manager.allocate_checkpoint(&mut self.pool, state, &mut outcome.reservation);
-            }
-        }
+        let state = lease.state.get_or_insert_with(Default::default);
+        let manager = self.state_cache.as_mut().expect("state cache enabled");
+        manager.apply(
+            &mut self.pool,
+            state,
+            state_plan,
+            reusable_tokens,
+            cumulative_tokens,
+            &mut outcome.reservation,
+        );
         for (key, copy) in sources {
             if self.prefix_match_unit.is_some() {
-                let manager = self.state_cache.as_mut().unwrap();
-                let state = lease.state.as_mut().unwrap();
                 if matches!(key, CacheKey::State { .. }) && !partial_source {
                     manager.hold_previous(state, copy);
                 } else {
@@ -1447,14 +1424,7 @@ impl VllmKvManager {
         lease.allocated_tokens = lease.allocated_tokens.max(cumulative_tokens);
         self.publish_removed(outcome.removed);
         NativeAllocation::Ready {
-            value: write_blocks
-                + new_tokens
-                + checkpoint_blocks
-                + if new_work {
-                    self.state_reserved_blocks()
-                } else {
-                    0
-                },
+            value: state_blocks + new_tokens,
             // A rank whose host tier stores state holds its store sources, so
             // this capacity has no pending reader.
             dependencies: Vec::new(),
@@ -1725,7 +1695,7 @@ impl VllmKvManager {
             manager.commit(&mut self.pool, state, computed_after, None);
             self.publish_removed(removed);
         } else if let (Some(manager), Some(state)) = (&mut self.state_cache, &mut lease.state) {
-            if !state.checkpoint.is_empty()
+            if !state.blocks.checkpoint.is_empty()
                 && let Some(copies) =
                     manager.publish_checkpoint(&mut self.pool, state, checkpoint_hash)
                 && let (Some(handoffs), Some(hash), Some(position)) = (
@@ -1747,22 +1717,19 @@ impl VllmKvManager {
             let speculative_drop = manager.speculative_drop();
             let prompt = sequence.num_input_tokens();
             let unit = self.prefix_match_unit.unwrap_or(self.block_size);
-            // Default retention keeps the final full replay boundary below
-            // the prompt, not every executed chunk or decode boundary; a
-            // block-aligned resend cannot match the final prompt block.
-            let (replay_full, resend_full, tail) =
-                state_boundaries(prompt, self.block_size, unit, speculative_drop);
-            let is_partial_tail = self.prefix_match_unit.is_some()
-                && computed_after == tail
-                && !computed_after.is_multiple_of(self.block_size);
-            // vLLM v0.29.0 also retains the shared-prefix junction state among
-            // its reachable boundaries.
-            let is_junction = manager.junction_checkpoints && junction == Some(computed_after);
+            let rules = StateAlignRules::state_cache(
+                self.block_size,
+                unit,
+                manager.prefill_checkpoint,
+                speculative_drop,
+            );
             let cacheable_boundary = self.prefix_match_unit.is_none()
-                || computed_after == replay_full
-                || computed_after == resend_full
-                || is_partial_tail
-                || is_junction;
+                || rules.retains(
+                    prompt,
+                    computed_after,
+                    self.block_size,
+                    junction.filter(|_| manager.junction_checkpoints),
+                );
             let hash = (publish_state
                 && cacheable_boundary
                 && self.enable_prefix_caching
@@ -2050,8 +2017,10 @@ impl VllmKvManager {
     pub(crate) fn satisfy_source_reuse_dependency(
         &mut self,
         dependency: SourceReuseDependency,
+        retain_source_read: bool,
     ) -> bool {
-        self.pool.satisfy_source_reuse_dependency(dependency)
+        self.pool
+            .satisfy_source_reuse_dependency(dependency, retain_source_read)
     }
 
     pub(crate) fn is_source_reuse_dependency_pending(
@@ -2117,16 +2086,7 @@ impl VllmKvManager {
             .then(|| lease.state_hash(tokens, self.block_size))
             .flatten();
             let state = lease.state.get_or_insert_with(Default::default);
-            state.working = (0..manager.blocks_per_state)
-                .map(|_| self.pool.allocate_private(&mut reservation.pool))
-                .collect();
-            state.speculative = (0..manager.speculative_blocks)
-                .map(|_| self.pool.allocate_private(&mut reservation.pool))
-                .collect();
-            state.computed_tokens = tokens;
-            if self.prefix_match_unit.is_some() {
-                state.working_slot = Some(tokens.saturating_sub(1) / self.block_size);
-            }
+            manager.start(&mut self.pool, state, &mut reservation.pool, tokens, tokens);
             if let Some(hash) = publish {
                 manager.publish_working(&mut self.pool, state, hash);
             }
@@ -2165,6 +2125,55 @@ impl VllmKvManager {
         lease.allocated_tokens = 0;
         // A re-admission searches the hit again. The stamp goes with the hit.
         lease.grouped_hit = None;
+    }
+
+    /// Free the grouped blocks of a completed source that a next query of
+    /// its `computed` tokens would skip. vLLM frees them on the processed-token
+    /// basis before it hands the block table to the connector (V32
+    /// `sched:3023-3031`, V31 `:2966-2974`), when it processes the outputs of
+    /// the pass that completed the source. A window group keeps its blocks
+    /// inside the window, a Mamba-type state group the block of the last
+    /// computed token, and full attention and a ring keep every block. The
+    /// release is the one of a pass, with its publish and LRU rules, but it
+    /// takes no fresh block: a state that the source published inside its
+    /// running block gets no copy, as vLLM copies it only at an allocation
+    /// (V32 `single:1855-1900`, V31 `:1891-1936`).
+    pub(crate) fn release_skipped_blocks(
+        &mut self,
+        owner: Uuid,
+        lease: &mut BlockRequestLease,
+        computed: usize,
+    ) {
+        lease.debug_assert_owner(owner);
+        let Some(grouped) = &mut self.grouped else {
+            return;
+        };
+        match &mut self.grouped_prefix {
+            Some(coordinator) => {
+                if let Some(block_lease) = lease
+                    .grouped
+                    .as_mut()
+                    .and_then(|grouped| grouped.block_lease.as_mut())
+                {
+                    // A finished request runs no next pass, so the previous
+                    // state block that a pass keeps one more step goes too.
+                    let released = coordinator.allocate(
+                        grouped.block_pool_mut().expect("block mode"),
+                        block_lease,
+                        lease.prompt_tokens,
+                        computed,
+                        computed,
+                        self.step + 1,
+                    );
+                    debug_assert!(released, "a release takes no fresh block");
+                }
+            }
+            None if lease.grouped.is_some() => {
+                let released = grouped.allocate(&mut lease.grouped, computed, computed);
+                debug_assert!(released, "a release takes no fresh bytes");
+            }
+            None => {}
+        }
     }
 
     pub(crate) fn finish_lease(&mut self, owner: Uuid, mut lease: BlockRequestLease) {
@@ -2507,7 +2516,7 @@ impl VllmKvManager {
             && lease
                 .state
                 .as_deref()
-                .is_none_or(|state| state.working.is_empty())
+                .is_none_or(|state| state.blocks.working.is_empty())
             && lease
                 .sequence_hash(miss.overlap_blocks)
                 .and_then(|hash| self.pool.prefix_hit(hash))
@@ -2580,7 +2589,7 @@ impl VllmKvManager {
                     .find(|&tokens| {
                         // A host load's state, landed at its prefix end.
                         lease.state.as_deref().is_some_and(|state| {
-                            !state.working.is_empty()
+                            !state.blocks.working.is_empty()
                                 && state.computed_tokens == tokens
                                 && tokens <= overlap_blocks * self.block_size
                         }) || lease
@@ -2636,7 +2645,9 @@ impl VllmKvManager {
             // there: the host lookup that chose the boundary applied its own
             // bounds.
             let landed = (lease.state.as_deref())
-                .filter(|state| manager.sliding_window.is_some() && !state.working.is_empty())
+                .filter(|state| {
+                    manager.sliding_window.is_some() && !state.blocks.working.is_empty()
+                })
                 .map(|state| state.computed_tokens / self.block_size)
                 .filter(|&blocks| blocks <= overlap_blocks);
             let needs_logits = sequence.generated_tokens() < sequence.max_output_tokens();
@@ -3383,7 +3394,7 @@ mod tests {
                 .is_some(),
             "a new store may follow the compute fenced behind the old reader"
         );
-        assert!(manager.satisfy_source_reuse_dependency(dependency));
+        assert!(manager.satisfy_source_reuse_dependency(dependency, false));
         assert!(
             manager
                 .snapshot_store_sources(owner, &lease, &[0])
@@ -3431,7 +3442,7 @@ mod tests {
 
         manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 0, 4);
         manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 4, 8);
-        assert!(manager.satisfy_source_reuse_dependency(dependency));
+        assert!(manager.satisfy_source_reuse_dependency(dependency, false));
         assert!(manager.pool.prefix_hit(9).is_some());
         assert!(manager.pool.prefix_hit(10).is_some());
     }
@@ -3602,7 +3613,7 @@ mod tests {
         );
         manager.finish_lease(owner, lease);
         assert_eq!(manager.num_active_blocks(), 0);
-        assert!(manager.satisfy_source_reuse_dependency(dependency));
+        assert!(manager.satisfy_source_reuse_dependency(dependency, false));
     }
 
     #[test]
@@ -3629,7 +3640,7 @@ mod tests {
         manager.finalize_lease_computed_prefix(owner, &mut sequence, &mut lease, 0, 8);
         assert!(manager.pool.prefix_hit(2).is_some());
         manager.finish_lease(owner, lease);
-        assert!(manager.satisfy_source_reuse_dependency(dependency));
+        assert!(manager.satisfy_source_reuse_dependency(dependency, false));
     }
 
     #[test]
@@ -3661,5 +3672,49 @@ mod tests {
         manager.finish_lease(owner, lease);
         assert_eq!(manager.num_active_blocks(), 0);
         assert_eq!(manager.num_inactive_blocks(), 1);
+    }
+
+    #[test]
+    fn memoized_prefix_hashes_equal_the_chain_over_the_prompt() {
+        // 16-token blocks hashed in 4-token units: a span is 2,048 tokens.
+        let owner = Uuid::nil();
+        let lease = |tokens: &[u32]| {
+            let (_, identities) =
+                RequestSequence::new(owner, tokens.into(), 0, 0, 16, true, false, false, None);
+            BlockRequestLease::new(owner, identities)
+        };
+        // A span that does not end on a block boundary has no key.
+        assert!(PrefixHashMemo::new(4, 24).is_none());
+        let mut memo = PrefixHashMemo::new(4, 16).unwrap();
+        // Room for three spans: a fourth starts the memo over.
+        memo.max_spans = 3;
+        // Two spans and a tail.
+        let first: Vec<u32> = (0..5000).collect();
+        // The first span of `first`, then another span and a tail.
+        let second: Vec<u32> = (0..3000).chain(9000..12_000).collect();
+        // One span, unlike the first span of `first` only in its last block.
+        let third: Vec<u32> = (0..2040).chain(30_000..30_060).collect();
+        // Each prompt with the spans the memo has recorded and kept after it.
+        // A span is marked the first time, kept the second and copied from
+        // the third; `second` copies the span it shares with `first`.
+        for (tokens, recorded, kept) in [
+            (&first, 2, 0),
+            (&first, 2, 2),
+            (&first, 2, 2),
+            (&second, 3, 2),
+            (&second, 3, 3),
+            (&second, 3, 3),
+            (&third, 1, 0),
+            (&first, 3, 0),
+        ] {
+            let mut plain = lease(tokens);
+            plain.configure_prefix_hashes(tokens, 4);
+            let mut memoized = lease(tokens);
+            memoized.configure_prefix_hashes_memoized(tokens, &mut memo);
+            assert_eq!(memoized.prefix_hashes, plain.prefix_hashes);
+            assert_eq!(memoized.prompt_tokens, tokens.len());
+            assert_eq!(memo.spans.len(), recorded);
+            assert_eq!(memo.hashes.len(), kept * PREFIX_MEMO_SPAN_UNITS);
+        }
     }
 }

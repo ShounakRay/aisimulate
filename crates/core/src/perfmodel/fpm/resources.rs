@@ -74,11 +74,13 @@ pub struct FpmCacheGroup {
     pub prefix_cacheable: Option<bool>,
     /// The bytes that vLLM's P/D connector reads for one block of this group in
     /// a transfer on one TP rank, for the vLLM version of the deployment. The
+    /// vLLM 0.33.0 probe importer writes it only from a prefix-cached phase
+    /// with the measured hybrid layout of GLM-5.3-Flash. The
     /// connector reads a block in regions that layers of other groups can
     /// share, so the value can be larger than `page_size_bytes`. Positive and at
-    /// most 2**53. The probe import of a vLLM 0.33.0 record does not write it:
-    /// what the P/D connector of vLLM 0.33.0 reads for a block depends on facts
-    /// that the record does not hold. Sizing does not read it.
+    /// most 2**53. A profile can supply the connector's measured or derived
+    /// per-group value. Grouped P/D requires this field for every group. Cache
+    /// sizing does not use it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_bytes_per_block: Option<u64>,
     /// The `num_prefill_checkpoint_blocks` of a Mamba spec: 0 or 1, and only
@@ -609,7 +611,11 @@ impl ForwardPassPerfModelConfig {
             deployment
                 .get("resources")
                 .cloned()
-                .ok_or_else(|| invalid("FPM deployment requires resources"))?,
+                .ok_or_else(|| {
+                    invalid(
+                        "FPM resources are pending; supply cache_layout, max_num_tokens, max_batch_size, provenance, and kv_bytes_per_token (linear) or cache_groups (grouped) before cache sizing or replay",
+                    )
+                })?,
         )
         .map_err(|error| invalid(format!("FPM resource profile: {error}")))?;
         resources.validate()?;
@@ -677,7 +683,7 @@ impl ForwardPassPerfModelConfig {
         Ok(Some(binding))
     }
 
-    fn fpm_deployment(&self) -> Result<Option<&serde_json::Value>, AicError> {
+    pub(super) fn fpm_deployment(&self) -> Result<Option<&serde_json::Value>, AicError> {
         let Some(profile) = &self.fpm_profile else {
             return Ok(None);
         };
@@ -1778,8 +1784,9 @@ mod tests {
                 .unwrap();
             }
         }
-        // A transfer size above the page of the group is valid: the field
-        // allows bytes beyond the page.
+        // The measured bytes that vLLM 0.32.0 reads for one attention block of
+        // GLM-5.3-Flash at TP 4, against the page of 13,045,120 bytes of the
+        // hand-made vLLM 0.31.0 profile (benchmarks/evidence/nixl-pd-transfer-bytes-20261115/).
         FpmCacheGroup {
             page_size_bytes: 13_045_120,
             transfer_bytes_per_block: Some(21_978_496),
